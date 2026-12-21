@@ -7,7 +7,7 @@
 
 No requiere conocimientos de programación para utilizar la interfaz.
 
-## 📥 Descargar UnirExcel
+## Descargar UnirExcel
 
 **Versión portable para Windows**
 

@@ -9,8 +9,6 @@ No requiere conocimientos de programación para utilizar la interfaz.
 
 ## 📥 Descargar UnirExcel
 
-https://img.shields.io/badge/⬇_Descargar-UnirExcel.exe-008000?style=for-the-badge&logo=windows](https://github.com/Javix01/Unir/releases/latest/download/UnirExcel.exe)
-
 **Versión portable para Windows**
 
 - ✅ No necesita instalación.

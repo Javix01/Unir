@@ -834,7 +834,7 @@ def comparar_filas(fuentes):
         for i, (_, fila) in enumerate(pendientes):
             for j, anterior in enumerate(resto):
                 iguales = sum(bool(x) and x == y for x, y in zip(fila, anterior))
-                similares = sum(bool(x) and bool(y) and SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= .80
+                similares = sum(bool(x) and bool(y) and SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= .70
                                 for x, y in zip(fila, anterior))
                 if iguales or similares:
                     puntuacion = sum(SequenceMatcher(None, x, y).ratio() for x, y in zip(fila, anterior))
@@ -851,7 +851,22 @@ def comparar_filas(fuentes):
                 detalle = " | ".join(f"{bcols[c]}: {x} -> {y}" for c, x, y in zip(orden, anterior, fila) if x != y)
                 estado = "MODIFICADA"
             else:
-                detalle, estado = "Ningún campo similar en filas disponibles de la base", "NUEVA"
+                # No declarar NUEVA solo porque la fila parecida ya se haya
+                # emparejado: buscar en TODA la base, incluso filas consumidas.
+                def campo_parecido(x, y):
+                    return bool(x) and bool(y) and (x == y or
+                        SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= .70)
+                parecidas = [anterior for anterior in antiguos
+                             if any(campo_parecido(x, y) for x, y in zip(fila, anterior))]
+                if parecidas:
+                    anterior = max(parecidas, key=lambda a: sum(
+                        SequenceMatcher(None, x.casefold(), y.casefold()).ratio()
+                        for x, y in zip(fila, a)))
+                    detalle = " | ".join(f"{bcols[c]}: {x} -> {y}"
+                                         for c, x, y in zip(orden, anterior, fila) if x != y)
+                    estado = "MODIFICADA"
+                else:
+                    detalle, estado = "Ningún campo similar en la base", "NUEVA"
             registro = {"Estado": estado, "Archivo": f.alias, "Fila Excel": numero, "Detalle": detalle}
             registro.update({bcols[c]: v for c, v in zip(orden, fila)})
             salida.append(registro)

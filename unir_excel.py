@@ -805,160 +805,107 @@ def abrir_archivo(ruta):
 
 
 
-# ================= COMPARADOR DE VERSIONES =================
-def _valor_comparable(v):
-    if pd.isna(v):
-        return ""
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return str(v).rstrip("0").rstrip(".") if "." in str(v) else str(v)
-    return str(v).strip()
-
-
-def comparar_versiones(fuentes, claves=None):
-    """Compara filas completas, sin identificador. Conserva duplicados.
-
-    Empareja primero filas idénticas; después filas parecidas sin reutilizarlas.
-    Una fila sin pareja suficientemente similar se considera nueva.
-    """
+# Comparador de filas completas (sin columna clave)
+def comparar_filas(fuentes):
     from collections import Counter
     if len(fuentes) < 2:
-        raise ValueError("Carga una tabla base y al menos una tabla para comparar.")
+        raise ValueError("Carga una tabla base y al menos una tabla adicional.")
     base = fuentes[0]
-    resultados = []
+    salida = []
     for f in fuentes[1:]:
-        # Alinear columnas por nombre, independientemente del orden.
-        columnas_base = {normalizar(c): c for c in base.df.columns}
-        columnas_actual = {normalizar(c): c for c in f.df.columns}
-        if set(columnas_base) != set(columnas_actual):
-            faltan = set(columnas_base) - set(columnas_actual)
-            sobran = set(columnas_actual) - set(columnas_base)
-            raise ValueError(f"{f.alias}: las columnas no coinciden con la base. "
-                             f"Faltan: {sorted(faltan)}. Adicionales: {sorted(sobran)}.")
-        nombres = list(columnas_base)
-        antiguas = [tuple(_valor_comparable(v) for v in fila)
-                    for fila in base.df[[columnas_base[n] for n in nombres]].itertuples(index=False, name=None)]
-        nuevas = [tuple(_valor_comparable(v) for v in fila)
-                  for fila in f.df[[columnas_actual[n] for n in nombres]].itertuples(index=False, name=None)]
-        disponibles = Counter(antiguas)
+        bcols = {normalizar(c): c for c in base.df.columns}
+        fcols = {normalizar(c): c for c in f.df.columns}
+        if set(bcols) != set(fcols) or len(bcols) != len(base.df.columns) or len(fcols) != len(f.df.columns):
+            raise ValueError(f"Las columnas de {f.alias} no coinciden con las de la base.")
+        orden = list(bcols)
+        def texto(v):
+            if pd.isna(v): return ""
+            if isinstance(v, float) and v.is_integer(): return str(int(v))
+            return str(v).strip()
+        antiguos = [tuple(map(texto, r)) for r in base.df[[bcols[c] for c in orden]].itertuples(index=False, name=None)]
+        actuales = [tuple(map(texto, r)) for r in f.df[[fcols[c] for c in orden]].itertuples(index=False, name=None)]
+        disponibles = Counter(antiguos)
         pendientes = []
-        for numero, fila in enumerate(nuevas, start=2):
-            if disponibles[fila]:
-                disponibles[fila] -= 1
-            else:
-                pendientes.append((numero, fila))
-        resto = []
-        for fila, cantidad in disponibles.items():
-            resto.extend([fila] * cantidad)
-        # Mejor parecido global entre filas aún sin pareja: mismo número de columnas,
-        # con al menos la mitad de las celdas idénticas, o alta similitud textual.
+        for numero, fila in enumerate(actuales, 2):
+            if disponibles[fila]: disponibles[fila] -= 1
+            else: pendientes.append((numero, fila))
+        resto = [fila for fila, n in disponibles.items() for _ in range(n)]
         candidatos = []
-        for i, (_, actual) in enumerate(pendientes):
+        for i, (_, fila) in enumerate(pendientes):
             for j, anterior in enumerate(resto):
-                iguales = sum(x == y for x, y in zip(actual, anterior))
-                parecido = sum(SequenceMatcher(None, x, y).ratio() for x, y in zip(actual, anterior)) / max(1, len(actual))
-                if iguales >= max(1, (len(actual) + 1) // 2) or parecido >= 0.82:
-                    candidatos.append((parecido, iguales, i, j))
+                iguales = sum(bool(x) and x == y for x, y in zip(fila, anterior))
+                similares = sum(bool(x) and bool(y) and SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= .80
+                                for x, y in zip(fila, anterior))
+                if iguales or similares:
+                    puntuacion = sum(SequenceMatcher(None, x, y).ratio() for x, y in zip(fila, anterior))
+                    candidatos.append((iguales * 2 + similares + puntuacion / len(orden), i, j))
         candidatos.sort(reverse=True)
-        parejas = {}
-        usados = set()
-        for _, _, i, j in candidatos:
+        parejas, usados = {}, set()
+        for _, i, j in candidatos:
             if i not in parejas and j not in usados:
                 parejas[i] = j
                 usados.add(j)
-        for i, (numero, actual) in enumerate(pendientes):
+        for i, (numero, fila) in enumerate(pendientes):
             if i in parejas:
                 anterior = resto[parejas[i]]
-                cambios = [f"{columnas_base[n]}: {x or '(vacío)'} -> {y or '(vacío)'}"
-                           for n, x, y in zip(nombres, anterior, actual) if x != y]
+                detalle = " | ".join(f"{bcols[c]}: {x} -> {y}" for c, x, y in zip(orden, anterior, fila) if x != y)
                 estado = "MODIFICADA"
-                detalle = " | ".join(cambios)
             else:
-                estado = "NUEVA"
-                detalle = "Fila completa no encontrada en la base"
-            registro = {"Estado": estado, "Tabla comparada": f.alias,
-                        "Fila Excel": numero, "Detalle": detalle}
-            registro.update({columnas_base[n]: valor for n, valor in zip(nombres, actual)})
-            resultados.append(registro)
-    columnas = ["Estado", "Tabla comparada", "Fila Excel", "Detalle"] + list(base.df.columns)
-    return pd.DataFrame(resultados, columns=columnas)
+                detalle, estado = "Ningún campo similar en filas disponibles de la base", "NUEVA"
+            registro = {"Estado": estado, "Archivo": f.alias, "Fila Excel": numero, "Detalle": detalle}
+            registro.update({bcols[c]: v for c, v in zip(orden, fila)})
+            salida.append(registro)
+    return pd.DataFrame(salida, columns=["Estado", "Archivo", "Fila Excel", "Detalle"] + list(base.df.columns))
 
-
-def exportar_comparacion(df, ruta):
-    from openpyxl.styles import PatternFill
-    exportar_excel(df, ruta, hoja="Comparación")
-    from openpyxl import load_workbook
-    libro = load_workbook(ruta)
-    hoja = libro["Comparación"]
-    colores = {"NUEVA": "C6EFCE", "MODIFICADA": "FFF2CC"}
-    for fila in hoja.iter_rows(min_row=2):
-        color = colores.get(fila[0].value)
-        if color:
-            for celda in fila:
-                celda.fill = PatternFill("solid", fgColor=color)
-    hoja.column_dimensions["D"].width = 85
-    libro.save(ruta)
-
-
-_original_construir_ui = App._construir_ui
-_original_fuentes_cambiadas = App._fuentes_cambiadas
-
-def _ui_con_comparador(self):
-    _original_construir_ui(self)
+_original_ui = App._construir_ui
+def _ui_comparar(self):
+    _original_ui(self)
     tab = ttk.Frame(self.nb, padding=8)
-    self.nb.add(tab, text="  Comparar Excel (cambios)  ")
-    ttk.Label(tab, text="La primera tabla de la lista es la BASE. Las demás se comparan con ella. "
-              "Se comparan TODAS las celdas de cada fila, sin seleccionar claves ni campos.",
-              wraplength=900).pack(anchor="w", pady=(0, 8))
-    self.marco_comparar_claves = ttk.Frame(tab)
-    self.marco_comparar_claves.pack(fill="x")
-    barra = ttk.Frame(tab)
-    barra.pack(fill="x", pady=10)
-    ttk.Button(barra, text="Comparar y ver cambios", command=self._comparar).pack(side="left")
-    ttk.Button(barra, text="Exportar cambios coloreados...", command=self._exportar_comparacion).pack(side="left", padx=8)
-    ttk.Label(tab, text="Verde: fila nueva. Amarillo: algún valor distinto. Sin cambios: no se muestra.").pack(anchor="w")
+    self.nb.add(tab, text="Comparar filas completas")
+    ttk.Label(tab, text="La primera tabla es la base. Se compara cada fila completa, sin claves. "
+              "Verde: ningún campo similar. Amarillo: al menos un campo similar y diferencias.",
+              wraplength=900).pack(anchor="w", pady=10)
+    ttk.Button(tab, text="Comparar filas", command=self._comparar_filas).pack(anchor="w", pady=5)
+    ttk.Button(tab, text="Exportar comparación coloreada", command=self._exportar_filas).pack(anchor="w", pady=5)
 
-def _actualizar_comparar_claves(self):
-    # No se necesita ninguna clave: se compara la fila entera.
-    pass
-
-def _fuentes_con_comparador(self):
-    _original_fuentes_cambiadas(self)
-    self._actualizar_comparar_claves()
-
-def _comparar(self):
+def _comparar_filas(self):
     try:
-        df = comparar_versiones(self.fuentes)
+        df = comparar_filas(self.fuentes)
     except Exception as e:
-        messagebox.showerror("No se puede comparar", str(e))
+        messagebox.showerror("Error de comparación", str(e))
         return None
-    self.resultado_comparacion = df
+    self.comparacion = df
     rellenar_tabla(self.tree_res, df)
-    self.tree_res.tag_configure("NUEVA", background="#C6EFCE")
-    self.tree_res.tag_configure("MODIFICADA", background="#FFF2CC")
+    for estado, color in (("NUEVA", "#C6EFCE"), ("MODIFICADA", "#FFF2CC")):
+        self.tree_res.tag_configure(estado, background=color)
     for item, estado in zip(self.tree_res.get_children(), df["Estado"].head(MAX_FILAS_VISTA)):
         self.tree_res.item(item, tags=(estado,))
-    nuevas = int((df["Estado"] == "NUEVA").sum())
-    self.estado.set(f"Comparación: {nuevas} nuevas (verde), {len(df)-nuevas} modificadas (amarillo). Sin cambios ocultos.")
+    self.estado.set(f"Comparación: {(df['Estado']=='NUEVA').sum()} nuevas, {(df['Estado']=='MODIFICADA').sum()} modificadas. Idénticas omitidas.")
     return df
 
-def _exportar_comparacion(self):
-    df = self._comparar()
-    if df is None:
-        return
-    ruta = filedialog.asksaveasfilename(title="Guardar comparación", defaultextension=".xlsx",
-                                        initialfile="comparacion.xlsx", filetypes=[("Excel", "*.xlsx")])
-    if ruta:
-        try:
-            exportar_comparacion(df, ruta)
-            messagebox.showinfo("Comparación guardada", f"Archivo guardado en:\n{ruta}")
-        except Exception as e:
-            messagebox.showerror("Error al guardar", str(e))
+def _exportar_filas(self):
+    df = self._comparar_filas()
+    if df is None: return
+    ruta = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile="comparacion_filas.xlsx", filetypes=[("Excel", "*.xlsx")])
+    if not ruta: return
+    try:
+        from openpyxl import load_workbook
+        from openpyxl.styles import PatternFill
+        exportar_excel(df, ruta, hoja="Comparación")
+        libro = load_workbook(ruta)
+        hoja = libro["Comparación"]
+        hoja.column_dimensions["D"].width = 85
+        for fila in hoja.iter_rows(min_row=2):
+            color = "C6EFCE" if fila[0].value == "NUEVA" else "FFF2CC"
+            for celda in fila: celda.fill = PatternFill("solid", fgColor=color)
+        libro.save(ruta)
+        messagebox.showinfo("Guardado", ruta)
+    except Exception as e:
+        messagebox.showerror("Error", str(e))
 
-App._construir_ui = _ui_con_comparador
-App._fuentes_cambiadas = _fuentes_con_comparador
-App._actualizar_comparar_claves = _actualizar_comparar_claves
-App._comparar = _comparar
-App._exportar_comparacion = _exportar_comparacion
+App._construir_ui = _ui_comparar
+App._comparar_filas = _comparar_filas
+App._exportar_filas = _exportar_filas
 
 if __name__ == "__main__":
     App().mainloop()

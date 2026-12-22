@@ -804,5 +804,162 @@ def abrir_archivo(ruta):
         pass
 
 
+
+# ================= COMPARADOR DE VERSIONES =================
+def _valor_comparable(v):
+    if pd.isna(v):
+        return ""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return str(v).rstrip("0").rstrip(".") if "." in str(v) else str(v)
+    return str(v).strip()
+
+
+def comparar_versiones(fuentes, claves):
+    """Primera tabla = referencia; restantes = versiones a comprobar.
+    Devuelve solo filas nuevas o modificadas y el detalle de cada cambio.
+    """
+    if len(fuentes) < 2:
+        raise ValueError("Carga una tabla base y al menos una tabla para comparar.")
+    base = fuentes[0]
+    col_base = claves.get(base.alias)
+    if col_base not in base.df.columns:
+        raise ValueError("Selecciona la columna identificadora de la tabla base.")
+
+    def indexar(f, columna):
+        if columna not in f.df.columns:
+            raise ValueError(f"Selecciona la columna identificadora de {f.alias}.")
+        indice = {}
+        for pos, fila in f.df.iterrows():
+            clave = _valor_comparable(fila[columna])
+            if not clave:
+                raise ValueError(f"{f.alias}: hay identificadores vacíos (fila {pos + 2}).")
+            if clave in indice:
+                raise ValueError(f"{f.alias}: identificador duplicado '{clave}'. Usa una clave única.")
+            indice[clave] = fila
+        return indice
+
+    originales = indexar(base, col_base)
+    resultados = []
+    for f in fuentes[1:]:
+        col = claves.get(f.alias)
+        actuales = indexar(f, col)
+        equivalencias = {}
+        for c in f.df.columns:
+            if c == col:
+                continue
+            pareja = next((b for b in base.df.columns if b != col_base and normalizar(b) == normalizar(c)), None)
+            if pareja is not None:
+                equivalencias[c] = pareja
+        if not equivalencias:
+            raise ValueError(f"{f.alias}: no hay columnas de datos comunes con la base.")
+        for clave, fila in actuales.items():
+            if clave not in originales:
+                resultados.append({"Estado": "NUEVA", "Tabla comparada": f.alias,
+                                   "Identificador": clave, "Campos modificados": "Fila nueva",
+                                   "Detalle": "No existe en la tabla base"})
+                continue
+            anterior = originales[clave]
+            diferencias = []
+            for actual, original in equivalencias.items():
+                antes = _valor_comparable(anterior[original])
+                despues = _valor_comparable(fila[actual])
+                if antes != despues:
+                    diferencias.append(f"{original}: {antes or '(vacío)'} -> {despues or '(vacío)'}")
+            if diferencias:
+                resultados.append({"Estado": "MODIFICADA", "Tabla comparada": f.alias,
+                                   "Identificador": clave,
+                                   "Campos modificados": ", ".join(e.split(":", 1)[0] for e in diferencias),
+                                   "Detalle": " | ".join(diferencias)})
+    return pd.DataFrame(resultados, columns=["Estado", "Tabla comparada", "Identificador", "Campos modificados", "Detalle"])
+
+
+def exportar_comparacion(df, ruta):
+    from openpyxl.styles import PatternFill
+    exportar_excel(df, ruta, hoja="Comparación")
+    from openpyxl import load_workbook
+    libro = load_workbook(ruta)
+    hoja = libro["Comparación"]
+    colores = {"NUEVA": "C6EFCE", "MODIFICADA": "FFF2CC"}
+    for fila in hoja.iter_rows(min_row=2):
+        color = colores.get(fila[0].value)
+        if color:
+            for celda in fila:
+                celda.fill = PatternFill("solid", fgColor=color)
+    hoja.column_dimensions["D"].width = 38
+    hoja.column_dimensions["E"].width = 85
+    libro.save(ruta)
+
+
+_original_construir_ui = App._construir_ui
+_original_fuentes_cambiadas = App._fuentes_cambiadas
+
+def _ui_con_comparador(self):
+    _original_construir_ui(self)
+    tab = ttk.Frame(self.nb, padding=8)
+    self.nb.add(tab, text="  Comparar Excel (cambios)  ")
+    ttk.Label(tab, text="La primera tabla de la lista es la BASE. Las demás se comparan con ella. "
+              "Selecciona una columna identificadora única por tabla (ID, código, DNI...).",
+              wraplength=900).pack(anchor="w", pady=(0, 8))
+    self.marco_comparar_claves = ttk.Frame(tab)
+    self.marco_comparar_claves.pack(fill="x")
+    barra = ttk.Frame(tab)
+    barra.pack(fill="x", pady=10)
+    ttk.Button(barra, text="Comparar y ver cambios", command=self._comparar).pack(side="left")
+    ttk.Button(barra, text="Exportar cambios coloreados...", command=self._exportar_comparacion).pack(side="left", padx=8)
+    ttk.Label(tab, text="Verde: fila nueva. Amarillo: algún valor distinto. Sin cambios: no se muestra.").pack(anchor="w")
+    self._actualizar_comparar_claves()
+
+def _actualizar_comparar_claves(self):
+    prev = {a: v.get() for a, v in getattr(self, "vars_comparar", {}).items()}
+    for w in self.marco_comparar_claves.winfo_children():
+        w.destroy()
+    self.vars_comparar = {}
+    for i, f in enumerate(self.fuentes):
+        ttk.Label(self.marco_comparar_claves, text=f.alias + (" (BASE)" if i == 0 else "")).grid(row=i, column=0, sticky="w", pady=2)
+        cols = list(f.df.columns)
+        sugerida = next((c for c in cols if normalizar(c) in ("id", "codigo", "dni", "nif", "referencia")), cols[0])
+        var = tk.StringVar(value=prev.get(f.alias) if prev.get(f.alias) in cols else sugerida)
+        ttk.Combobox(self.marco_comparar_claves, values=cols, textvariable=var, state="readonly", width=35).grid(row=i, column=1, padx=10, pady=2)
+        self.vars_comparar[f.alias] = var
+
+def _fuentes_con_comparador(self):
+    _original_fuentes_cambiadas(self)
+    self._actualizar_comparar_claves()
+
+def _comparar(self):
+    try:
+        df = comparar_versiones(self.fuentes, {a: v.get() for a, v in self.vars_comparar.items()})
+    except Exception as e:
+        messagebox.showerror("No se puede comparar", str(e))
+        return None
+    self.resultado_comparacion = df
+    rellenar_tabla(self.tree_res, df)
+    self.tree_res.tag_configure("NUEVA", background="#C6EFCE")
+    self.tree_res.tag_configure("MODIFICADA", background="#FFF2CC")
+    for item, estado in zip(self.tree_res.get_children(), df["Estado"].head(MAX_FILAS_VISTA)):
+        self.tree_res.item(item, tags=(estado,))
+    nuevas = int((df["Estado"] == "NUEVA").sum())
+    self.estado.set(f"Comparación: {nuevas} nuevas (verde), {len(df)-nuevas} modificadas (amarillo). Sin cambios ocultos.")
+    return df
+
+def _exportar_comparacion(self):
+    df = self._comparar()
+    if df is None:
+        return
+    ruta = filedialog.asksaveasfilename(title="Guardar comparación", defaultextension=".xlsx",
+                                        initialfile="comparacion.xlsx", filetypes=[("Excel", "*.xlsx")])
+    if ruta:
+        try:
+            exportar_comparacion(df, ruta)
+            messagebox.showinfo("Comparación guardada", f"Archivo guardado en:\n{ruta}")
+        except Exception as e:
+            messagebox.showerror("Error al guardar", str(e))
+
+App._construir_ui = _ui_con_comparador
+App._fuentes_cambiadas = _fuentes_con_comparador
+App._actualizar_comparar_claves = _actualizar_comparar_claves
+App._comparar = _comparar
+App._exportar_comparacion = _exportar_comparacion
+
 if __name__ == "__main__":
     App().mainloop()

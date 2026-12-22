@@ -814,63 +814,73 @@ def _valor_comparable(v):
     return str(v).strip()
 
 
-def comparar_versiones(fuentes, claves):
-    """Primera tabla = referencia; restantes = versiones a comprobar.
-    Devuelve solo filas nuevas o modificadas y el detalle de cada cambio.
+def comparar_versiones(fuentes, claves=None):
+    """Compara filas completas, sin identificador. Conserva duplicados.
+
+    Empareja primero filas idénticas; después filas parecidas sin reutilizarlas.
+    Una fila sin pareja suficientemente similar se considera nueva.
     """
+    from collections import Counter
     if len(fuentes) < 2:
         raise ValueError("Carga una tabla base y al menos una tabla para comparar.")
     base = fuentes[0]
-    col_base = claves.get(base.alias)
-    if col_base not in base.df.columns:
-        raise ValueError("Selecciona la columna identificadora de la tabla base.")
-
-    def indexar(f, columna):
-        if columna not in f.df.columns:
-            raise ValueError(f"Selecciona la columna identificadora de {f.alias}.")
-        indice = {}
-        for pos, fila in f.df.iterrows():
-            clave = _valor_comparable(fila[columna])
-            if not clave:
-                raise ValueError(f"{f.alias}: hay identificadores vacíos (fila {pos + 2}).")
-            if clave in indice:
-                raise ValueError(f"{f.alias}: identificador duplicado '{clave}'. Usa una clave única.")
-            indice[clave] = fila
-        return indice
-
-    originales = indexar(base, col_base)
     resultados = []
     for f in fuentes[1:]:
-        col = claves.get(f.alias)
-        actuales = indexar(f, col)
-        equivalencias = {}
-        for c in f.df.columns:
-            if c == col:
-                continue
-            pareja = next((b for b in base.df.columns if b != col_base and normalizar(b) == normalizar(c)), None)
-            if pareja is not None:
-                equivalencias[c] = pareja
-        if not equivalencias:
-            raise ValueError(f"{f.alias}: no hay columnas de datos comunes con la base.")
-        for clave, fila in actuales.items():
-            if clave not in originales:
-                resultados.append({"Estado": "NUEVA", "Tabla comparada": f.alias,
-                                   "Identificador": clave, "Campos modificados": "Fila nueva",
-                                   "Detalle": "No existe en la tabla base"})
-                continue
-            anterior = originales[clave]
-            diferencias = []
-            for actual, original in equivalencias.items():
-                antes = _valor_comparable(anterior[original])
-                despues = _valor_comparable(fila[actual])
-                if antes != despues:
-                    diferencias.append(f"{original}: {antes or '(vacío)'} -> {despues or '(vacío)'}")
-            if diferencias:
-                resultados.append({"Estado": "MODIFICADA", "Tabla comparada": f.alias,
-                                   "Identificador": clave,
-                                   "Campos modificados": ", ".join(e.split(":", 1)[0] for e in diferencias),
-                                   "Detalle": " | ".join(diferencias)})
-    return pd.DataFrame(resultados, columns=["Estado", "Tabla comparada", "Identificador", "Campos modificados", "Detalle"])
+        # Alinear columnas por nombre, independientemente del orden.
+        columnas_base = {normalizar(c): c for c in base.df.columns}
+        columnas_actual = {normalizar(c): c for c in f.df.columns}
+        if set(columnas_base) != set(columnas_actual):
+            faltan = set(columnas_base) - set(columnas_actual)
+            sobran = set(columnas_actual) - set(columnas_base)
+            raise ValueError(f"{f.alias}: las columnas no coinciden con la base. "
+                             f"Faltan: {sorted(faltan)}. Adicionales: {sorted(sobran)}.")
+        nombres = list(columnas_base)
+        antiguas = [tuple(_valor_comparable(v) for v in fila)
+                    for fila in base.df[[columnas_base[n] for n in nombres]].itertuples(index=False, name=None)]
+        nuevas = [tuple(_valor_comparable(v) for v in fila)
+                  for fila in f.df[[columnas_actual[n] for n in nombres]].itertuples(index=False, name=None)]
+        disponibles = Counter(antiguas)
+        pendientes = []
+        for numero, fila in enumerate(nuevas, start=2):
+            if disponibles[fila]:
+                disponibles[fila] -= 1
+            else:
+                pendientes.append((numero, fila))
+        resto = []
+        for fila, cantidad in disponibles.items():
+            resto.extend([fila] * cantidad)
+        # Mejor parecido global entre filas aún sin pareja: mismo número de columnas,
+        # con al menos la mitad de las celdas idénticas, o alta similitud textual.
+        candidatos = []
+        for i, (_, actual) in enumerate(pendientes):
+            for j, anterior in enumerate(resto):
+                iguales = sum(x == y for x, y in zip(actual, anterior))
+                parecido = sum(SequenceMatcher(None, x, y).ratio() for x, y in zip(actual, anterior)) / max(1, len(actual))
+                if iguales >= max(1, (len(actual) + 1) // 2) or parecido >= 0.82:
+                    candidatos.append((parecido, iguales, i, j))
+        candidatos.sort(reverse=True)
+        parejas = {}
+        usados = set()
+        for _, _, i, j in candidatos:
+            if i not in parejas and j not in usados:
+                parejas[i] = j
+                usados.add(j)
+        for i, (numero, actual) in enumerate(pendientes):
+            if i in parejas:
+                anterior = resto[parejas[i]]
+                cambios = [f"{columnas_base[n]}: {x or '(vacío)'} -> {y or '(vacío)'}"
+                           for n, x, y in zip(nombres, anterior, actual) if x != y]
+                estado = "MODIFICADA"
+                detalle = " | ".join(cambios)
+            else:
+                estado = "NUEVA"
+                detalle = "Fila completa no encontrada en la base"
+            registro = {"Estado": estado, "Tabla comparada": f.alias,
+                        "Fila Excel": numero, "Detalle": detalle}
+            registro.update({columnas_base[n]: valor for n, valor in zip(nombres, actual)})
+            resultados.append(registro)
+    columnas = ["Estado", "Tabla comparada", "Fila Excel", "Detalle"] + list(base.df.columns)
+    return pd.DataFrame(resultados, columns=columnas)
 
 
 def exportar_comparacion(df, ruta):
@@ -885,8 +895,7 @@ def exportar_comparacion(df, ruta):
         if color:
             for celda in fila:
                 celda.fill = PatternFill("solid", fgColor=color)
-    hoja.column_dimensions["D"].width = 38
-    hoja.column_dimensions["E"].width = 85
+    hoja.column_dimensions["D"].width = 85
     libro.save(ruta)
 
 
@@ -898,7 +907,7 @@ def _ui_con_comparador(self):
     tab = ttk.Frame(self.nb, padding=8)
     self.nb.add(tab, text="  Comparar Excel (cambios)  ")
     ttk.Label(tab, text="La primera tabla de la lista es la BASE. Las demás se comparan con ella. "
-              "Selecciona una columna identificadora única por tabla (ID, código, DNI...).",
+              "Se comparan TODAS las celdas de cada fila, sin seleccionar claves ni campos.",
               wraplength=900).pack(anchor="w", pady=(0, 8))
     self.marco_comparar_claves = ttk.Frame(tab)
     self.marco_comparar_claves.pack(fill="x")
@@ -907,20 +916,10 @@ def _ui_con_comparador(self):
     ttk.Button(barra, text="Comparar y ver cambios", command=self._comparar).pack(side="left")
     ttk.Button(barra, text="Exportar cambios coloreados...", command=self._exportar_comparacion).pack(side="left", padx=8)
     ttk.Label(tab, text="Verde: fila nueva. Amarillo: algún valor distinto. Sin cambios: no se muestra.").pack(anchor="w")
-    self._actualizar_comparar_claves()
 
 def _actualizar_comparar_claves(self):
-    prev = {a: v.get() for a, v in getattr(self, "vars_comparar", {}).items()}
-    for w in self.marco_comparar_claves.winfo_children():
-        w.destroy()
-    self.vars_comparar = {}
-    for i, f in enumerate(self.fuentes):
-        ttk.Label(self.marco_comparar_claves, text=f.alias + (" (BASE)" if i == 0 else "")).grid(row=i, column=0, sticky="w", pady=2)
-        cols = list(f.df.columns)
-        sugerida = next((c for c in cols if normalizar(c) in ("id", "codigo", "dni", "nif", "referencia")), cols[0])
-        var = tk.StringVar(value=prev.get(f.alias) if prev.get(f.alias) in cols else sugerida)
-        ttk.Combobox(self.marco_comparar_claves, values=cols, textvariable=var, state="readonly", width=35).grid(row=i, column=1, padx=10, pady=2)
-        self.vars_comparar[f.alias] = var
+    # No se necesita ninguna clave: se compara la fila entera.
+    pass
 
 def _fuentes_con_comparador(self):
     _original_fuentes_cambiadas(self)
@@ -928,7 +927,7 @@ def _fuentes_con_comparador(self):
 
 def _comparar(self):
     try:
-        df = comparar_versiones(self.fuentes, {a: v.get() for a, v in self.vars_comparar.items()})
+        df = comparar_versiones(self.fuentes)
     except Exception as e:
         messagebox.showerror("No se puede comparar", str(e))
         return None

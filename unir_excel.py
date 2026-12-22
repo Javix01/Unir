@@ -81,6 +81,7 @@ def similitud(a, b):
 def limpiar_tabla(df):
     """Quita filas/columnas vacías y deja nombres de columna como texto."""
     df = df.dropna(how="all").dropna(axis=1, how="all")
+    filas_excel = [int(i) for i in df.index]
     nombres, vistos = [], {}
     for i, c in enumerate(df.columns):
         nombre = str(c).strip()
@@ -93,7 +94,9 @@ def limpiar_tabla(df):
             vistos[nombre] = 1
         nombres.append(nombre)
     df.columns = nombres
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    df.attrs["filas_excel"] = filas_excel  # nº de fila en el archivo original
+    return df
 
 
 def leer_tabla(ruta, hoja, fila_encabezado=1):
@@ -113,7 +116,13 @@ def leer_tabla(ruta, hoja, fila_encabezado=1):
         # dtype=object respeta el valor tal cual está en Excel
         # (p. ej. un código "00123" escrito como texto no pierde los ceros)
         df = pd.read_excel(ruta, sheet_name=hoja, header=cabecera, dtype=object)
-    return limpiar_tabla(df).infer_objects()
+    # índice = nº de fila en el archivo (encabezado en la fila cabecera+1)
+    df.index = range(cabecera + 2, cabecera + 2 + len(df))
+    df = limpiar_tabla(df)
+    filas = df.attrs["filas_excel"]
+    df = df.infer_objects()
+    df.attrs["filas_excel"] = filas
+    return df
 
 
 def nombres_hojas(ruta):
@@ -806,67 +815,129 @@ def abrir_archivo(ruta):
 
 
 # Comparador de filas completas (sin columna clave)
+#
+# Regla de colores:
+#   * Idéntica a una fila de la base           -> se omite.
+#   * MODIFICADA (amarillo): pequeña modificación de una fila de la base:
+#     al menos la mitad de sus campos coincide (un campo igual vale 1 punto,
+#     uno casi igual vale 0,5) y como mínimo un campo es idéntico.
+#   * NUEVA (verde): no se parece lo suficiente a ninguna fila de la base,
+#     o es una copia repetida de una fila que ya existía.
+UMBRAL_CASI_IGUAL = 0.85    # similitud de texto para "casi igual" ("Pérez" ~ "Peres")
+UMBRAL_MODIFICADA = 0.5     # parte mínima de la fila que debe coincidir
+MAX_CANDIDATAS = 50         # filas de la base que se puntúan por cada fila pendiente
+
+
+def _texto_celda(v):
+    if pd.isna(v):
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def _puntuar(fila, anterior):
+    """Devuelve (iguales, puntos, columnas_útiles) comparando dos filas."""
+    iguales, puntos, utiles = 0, 0.0, 0
+    for x, y in zip(fila, anterior):
+        if not x and not y:
+            continue  # dos celdas vacías no cuentan como coincidencia
+        utiles += 1
+        if x == y:
+            iguales += 1
+            puntos += 1
+        elif x and y and SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= UMBRAL_CASI_IGUAL:
+            puntos += 0.5
+    return iguales, puntos, utiles
+
+
+def _es_pequena_modificacion(fila, anterior):
+    iguales, puntos, utiles = _puntuar(fila, anterior)
+    if not utiles:
+        return False, 0.0
+    ok = puntos / utiles >= UMBRAL_MODIFICADA and (iguales >= 1 or utiles == 1)
+    return ok, puntos / utiles
+
+
 def comparar_filas(fuentes):
-    from collections import Counter
+    from collections import Counter, defaultdict
     if len(fuentes) < 2:
         raise ValueError("Carga una tabla base y al menos una tabla adicional.")
     base = fuentes[0]
+    bcols = {normalizar(c): c for c in base.df.columns}
+    orden = list(bcols)
+    antiguos = [tuple(map(_texto_celda, r)) for r in
+                base.df[[bcols[c] for c in orden]].itertuples(index=False, name=None)]
+    conjunto_antiguos = set(antiguos)
+
+    # Índice (columna, valor) -> filas de la base, para no comparar todo con todo
+    indice = defaultdict(list)
+    for j, fila in enumerate(antiguos):
+        for k, v in enumerate(fila):
+            if v:
+                indice[(k, v)].append(j)
+
     salida = []
     for f in fuentes[1:]:
-        bcols = {normalizar(c): c for c in base.df.columns}
         fcols = {normalizar(c): c for c in f.df.columns}
         if set(bcols) != set(fcols) or len(bcols) != len(base.df.columns) or len(fcols) != len(f.df.columns):
-            raise ValueError(f"Las columnas de {f.alias} no coinciden con las de la base.")
-        orden = list(bcols)
-        def texto(v):
-            if pd.isna(v): return ""
-            if isinstance(v, float) and v.is_integer(): return str(int(v))
-            return str(v).strip()
-        antiguos = [tuple(map(texto, r)) for r in base.df[[bcols[c] for c in orden]].itertuples(index=False, name=None)]
-        actuales = [tuple(map(texto, r)) for r in f.df[[fcols[c] for c in orden]].itertuples(index=False, name=None)]
-        disponibles = Counter(antiguos)
+            raise ValueError(f"Las columnas de «{f.alias}» no coinciden con las de la base "
+                             f"(«{base.alias}»). Deben llamarse igual, aunque estén en otro orden.")
+        actuales = [tuple(map(_texto_celda, r)) for r in
+                    f.df[[fcols[c] for c in orden]].itertuples(index=False, name=None)]
+        filas_excel = f.df.attrs.get("filas_excel") or list(range(2, len(f.df) + 2))
+
+        # 1) Filas idénticas: se consumen y no aparecen en el resultado
+        libres = defaultdict(list)
+        for j, fila in enumerate(antiguos):
+            libres[fila].append(j)
+        usadas = set()
         pendientes = []
-        for numero, fila in enumerate(actuales, 2):
-            if disponibles[fila]: disponibles[fila] -= 1
-            else: pendientes.append((numero, fila))
-        resto = [fila for fila, n in disponibles.items() for _ in range(n)]
-        candidatos = []
-        for i, (_, fila) in enumerate(pendientes):
-            for j, anterior in enumerate(resto):
-                iguales = sum(bool(x) and x == y for x, y in zip(fila, anterior))
-                similares = sum(bool(x) and bool(y) and SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= .70
-                                for x, y in zip(fila, anterior))
-                if iguales or similares:
-                    puntuacion = sum(SequenceMatcher(None, x, y).ratio() for x, y in zip(fila, anterior))
-                    candidatos.append((iguales * 2 + similares + puntuacion / len(orden), i, j))
-        candidatos.sort(reverse=True)
-        parejas, usados = {}, set()
-        for _, i, j in candidatos:
-            if i not in parejas and j not in usados:
-                parejas[i] = j
-                usados.add(j)
-        for i, (numero, fila) in enumerate(pendientes):
-            if i in parejas:
-                anterior = resto[parejas[i]]
-                detalle = " | ".join(f"{bcols[c]}: {x} -> {y}" for c, x, y in zip(orden, anterior, fila) if x != y)
-                estado = "MODIFICADA"
+        for numero, fila in zip(filas_excel, actuales):
+            if libres[fila]:
+                usadas.add(libres[fila].pop())
             else:
-                # No declarar NUEVA solo porque la fila parecida ya se haya
-                # emparejado: buscar en TODA la base, incluso filas consumidas.
-                def campo_parecido(x, y):
-                    return bool(x) and bool(y) and (x == y or
-                        SequenceMatcher(None, x.casefold(), y.casefold()).ratio() >= .70)
-                parecidas = [anterior for anterior in antiguos
-                             if any(campo_parecido(x, y) for x, y in zip(fila, anterior))]
-                if parecidas:
-                    anterior = max(parecidas, key=lambda a: sum(
-                        SequenceMatcher(None, x.casefold(), y.casefold()).ratio()
-                        for x, y in zip(fila, a)))
-                    detalle = " | ".join(f"{bcols[c]}: {x} -> {y}"
-                                         for c, x, y in zip(orden, anterior, fila) if x != y)
-                    estado = "MODIFICADA"
-                else:
-                    detalle, estado = "Ningún campo similar en la base", "NUEVA"
+                pendientes.append((numero, fila))
+
+        # 2) Para cada fila pendiente, filas parecidas de la base
+        candidatos = []          # (puntuación, i_pendiente, j_base)
+        mejor_de = {}            # i -> (puntuación, j) entre TODAS las filas de la base
+        for i, (_, fila) in enumerate(pendientes):
+            if fila in conjunto_antiguos:
+                continue         # copia repetida de una fila existente -> NUEVA
+            golpes = Counter(j for k, v in enumerate(fila) if v for j in indice.get((k, v), ()))
+            if golpes:
+                posibles = [j for j, _ in golpes.most_common(MAX_CANDIDATAS)]
+            elif len(orden) == 1:
+                posibles = range(len(antiguos))  # tabla de una sola columna
+            else:
+                posibles = []
+            for j in posibles:
+                ok, punt = _es_pequena_modificacion(fila, antiguos[j])
+                if ok:
+                    candidatos.append((punt, i, j))
+                    if i not in mejor_de or punt > mejor_de[i][0]:
+                        mejor_de[i] = (punt, j)
+
+        # 3) Emparejar primero con filas de la base aún libres (la mejor pareja gana)
+        candidatos.sort(reverse=True)
+        parejas = {}
+        for _, i, j in candidatos:
+            if i not in parejas and j not in usadas:
+                parejas[i] = j
+                usadas.add(j)
+
+        for i, (numero, fila) in enumerate(pendientes):
+            j = parejas.get(i, mejor_de.get(i, (None, None))[1])
+            if j is not None:
+                anterior = antiguos[j]
+                estado = "MODIFICADA"
+                detalle = " | ".join(f"{bcols[c]}: {x or '(vacío)'} -> {y or '(vacío)'}"
+                                     for c, x, y in zip(orden, anterior, fila) if x != y)
+            elif fila in conjunto_antiguos:
+                estado, detalle = "NUEVA", "Fila repetida: ya existe una idéntica en la base"
+            else:
+                estado, detalle = "NUEVA", "No se parece a ninguna fila de la base"
             registro = {"Estado": estado, "Archivo": f.alias, "Fila Excel": numero, "Detalle": detalle}
             registro.update({bcols[c]: v for c, v in zip(orden, fila)})
             salida.append(registro)
@@ -878,7 +949,9 @@ def _ui_comparar(self):
     tab = ttk.Frame(self.nb, padding=8)
     self.nb.add(tab, text="Comparar filas completas")
     ttk.Label(tab, text="La primera tabla es la base. Se compara cada fila completa, sin claves. "
-              "Verde: ningún campo similar. Amarillo: al menos un campo similar y diferencias.",
+              "Verde: fila nueva (no se parece a ninguna de la base). "
+              "Amarillo: pequeña modificación (coincide al menos la mitad de sus campos). "
+              "Las filas idénticas se omiten.",
               wraplength=900).pack(anchor="w", pady=10)
     ttk.Button(tab, text="Comparar filas", command=self._comparar_filas).pack(anchor="w", pady=5)
     ttk.Button(tab, text="Exportar comparación coloreada", command=self._exportar_filas).pack(anchor="w", pady=5)
